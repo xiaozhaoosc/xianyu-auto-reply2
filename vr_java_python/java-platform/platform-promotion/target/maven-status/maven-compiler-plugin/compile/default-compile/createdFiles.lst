@@ -1,0 +1,10 @@
+com\xyun\platform\promotion\controller\MaterialController.class
+com\xyun\platform\promotion\controller\PromotionAccountController.class
+com\xyun\platform\promotion\controller\PublishRuleController.class
+com\xyun\platform\promotion\controller\SettlementController.class
+com\xyun\platform\promotion\service\PromotionService.class
+com\xyun\platform\promotion\controller\AuthController.class
+com\xyun\platform\promotion\config\SecurityConfig.class
+com\xyun\platform\promotion\controller\SelectionRuleController.class
+com\xyun\platform\promotion\PlatformPromotionApplication.class
+com\xyun\platform\promotion\service\PromotionAuthService.class

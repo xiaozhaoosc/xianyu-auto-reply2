@@ -1,0 +1,4 @@
+com\xyun\platform\rules\RuleEngineService.class
+com\xyun\platform\rules\fact\DeliveryCheckFact.class
+com\xyun\platform\rules\fact\ReplyCheckFact.class
+com\xyun\platform\rules\DroolsConfig.class

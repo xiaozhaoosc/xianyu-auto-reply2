@@ -46,7 +46,7 @@
 5. 极验 captcha_id/private_key 硬编码
 
 ## 访问地址
-- 前端: http://192.168.50.160:9000
+- 前端: http://10.8.0.1:9000
 - 后端 API: http://localhost:8089
 - WebSocket: http://localhost:8090
 - 调度器: http://localhost:8091

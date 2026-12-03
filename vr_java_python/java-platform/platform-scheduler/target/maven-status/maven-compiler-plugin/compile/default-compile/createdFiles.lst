@@ -1,0 +1,17 @@
+com\xyun\platform\scheduler\job\ScheduledRedeliveryJob.class
+com\xyun\platform\scheduler\job\GoofishCrawlJob.class
+com\xyun\platform\scheduler\PlatformSchedulerApplication.class
+com\xyun\platform\scheduler\job\AutoRedFlowerJob.class
+com\xyun\platform\scheduler\job\AutoRateJob.class
+com\xyun\platform\scheduler\job\LoginRenewJob$RenewResult.class
+com\xyun\platform\scheduler\job\AutoDeliveryJob.class
+com\xyun\platform\scheduler\controller\SchedulerHealthController.class
+com\xyun\platform\scheduler\job\LoginRenewJob.class
+com\xyun\platform\scheduler\job\ApiCookieRenewJob.class
+com\xyun\platform\scheduler\job\ScheduledRateJob.class
+com\xyun\platform\scheduler\job\CloseNoticeJob.class
+com\xyun\platform\scheduler\job\ItemPolishJob.class
+com\xyun\platform\scheduler\job\OrderSyncJob.class
+com\xyun\platform\scheduler\job\DbBackupJob.class
+com\xyun\platform\scheduler\job\CookieRefreshJob.class
+com\xyun\platform\scheduler\job\SampleJob.class
