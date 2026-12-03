@@ -6,8 +6,8 @@
  */
 import { useState, useEffect } from 'react'
 import type { FormEvent, ChangeEvent } from 'react'
-import { X, Loader2, ImagePlus } from 'lucide-react'
-import { updateCard, createCard, uploadCardImage, type CardData } from '@/api/cards'
+import { X, Loader2, ImagePlus, Play } from 'lucide-react'
+import { updateCard, createCard, uploadCardImage, testScript, type CardData, type TestScriptResult } from '@/api/cards'
 import { useUIStore } from '@/store/uiStore'
 import { Select } from '@/components/common/Select'
 import { getSystemSettings } from '@/api/settings'
@@ -17,6 +17,7 @@ const cardTypeOptions = [
   { value: 'text', label: '固定文字' },
   { value: 'data', label: '批量数据' },
   { value: 'api', label: 'API接口' },
+  { value: 'script', label: 'Python脚本' },
   { value: 'image', label: '图片' },
 ]
 
@@ -42,13 +43,20 @@ const postParams = [
 // 卡券表单数据类型
 interface CardFormData {
   name: string
-  type: 'api' | 'text' | 'data' | 'image' | ''
+  type: 'api' | 'text' | 'data' | 'image' | 'script' | ''
   apiUrl: string
   apiMethod: 'GET' | 'POST'
   apiTimeout: number
   apiHeaders: string
   apiParams: string
   apiResponseField: string
+  // 脚本类型（script）：inline=后台写代码，file=服务器上的 .py 路径
+  scriptSource: 'inline' | 'file'
+  scriptCode: string
+  scriptPath: string
+  scriptTimeoutSeconds: number
+  scriptCwd: string
+  scriptEnv: string
   textContent: string
   dataContent: string
   imageUrls: string[]
@@ -93,6 +101,12 @@ export function cardToFormData(card: CardData): CardFormData {
     apiHeaders: card.api_config?.headers || '',
     apiParams: card.api_config?.params || '',
     apiResponseField: card.api_config?.response_field || '',
+    scriptSource: card.script_config?.source || 'inline',
+    scriptCode: card.script_config?.code || '',
+    scriptPath: card.script_config?.path || '',
+    scriptTimeoutSeconds: card.script_config?.timeout_seconds || 10,
+    scriptCwd: card.script_config?.cwd || '',
+    scriptEnv: card.script_config?.env ? JSON.stringify(card.script_config.env, null, 2) : '',
     textContent: card.text_content || '',
     dataContent: card.data_content || '',
     imageUrls: imageUrlsList,
@@ -127,6 +141,12 @@ export const emptyCardFormData: CardFormData = {
   apiHeaders: '',
   apiParams: '',
   apiResponseField: '',
+  scriptSource: 'inline',
+  scriptCode: '',
+  scriptPath: '',
+  scriptTimeoutSeconds: 10,
+  scriptCwd: '',
+  scriptEnv: '',
   textContent: '',
   dataContent: '',
   imageUrls: [],
@@ -147,6 +167,8 @@ export function CardFormModal({ cardId, initialData, onClose, onSaved }: CardFor
   const { addToast } = useUIStore()
   const [formData, setFormData] = useState<CardFormData>(initialData)
   const [saving, setSaving] = useState(false)
+  const [testing, setTesting] = useState(false)
+  const [testResult, setTestResult] = useState<TestScriptResult | null>(null)
   const [feeRate, setFeeRate] = useState('')
   const [feeType, setFeeType] = useState('fixed')
 
@@ -204,6 +226,30 @@ export function CardFormModal({ cardId, initialData, onClose, onSaved }: CardFor
     if (formData.type === 'data' && !formData.dataContent.trim()) {
       addToast({ type: 'warning', message: '请输入批量数据' })
       return false
+    }
+    if (formData.type === 'script') {
+      if (formData.scriptSource === 'inline' && !formData.scriptCode.trim()) {
+        addToast({ type: 'warning', message: '请填写脚本代码' })
+        return false
+      }
+      if (formData.scriptSource === 'file' && !formData.scriptPath.trim()) {
+        addToast({ type: 'warning', message: '请填写脚本文件路径' })
+        return false
+      }
+      if (formData.scriptTimeoutSeconds < 1 || formData.scriptTimeoutSeconds > 30) {
+        addToast({ type: 'warning', message: '脚本超时时间必须在 1-30 秒之间' })
+        return false
+      }
+      if (new TextEncoder().encode(formData.scriptCode).length > 128 * 1024) {
+        addToast({ type: 'warning', message: '脚本代码不能超过 128KB' })
+        return false
+      }
+      if (formData.scriptEnv.trim()) {
+        try { JSON.parse(formData.scriptEnv) } catch {
+          addToast({ type: 'warning', message: '环境变量格式错误，请输入有效的JSON' })
+          return false
+        }
+      }
     }
     if (formData.isMultiSpec && (!formData.specName.trim() || !formData.specValue.trim())) {
       addToast({ type: 'warning', message: '多规格卡券必须填写规格名称和规格值' })
@@ -269,6 +315,54 @@ export function CardFormModal({ cardId, initialData, onClose, onSaved }: CardFor
     return true
   }
 
+  // 组装脚本配置（保存与试运行共用）
+  const buildScriptConfig = (): NonNullable<CardData['script_config']> => {
+    let env: Record<string, string> | undefined
+    if (formData.scriptEnv.trim()) {
+      try {
+        const parsed = JSON.parse(formData.scriptEnv)
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          env = parsed as Record<string, string>
+        }
+      } catch {
+        env = undefined
+      }
+    }
+    return {
+      source: formData.scriptSource,
+      code: formData.scriptSource === 'inline' ? formData.scriptCode : undefined,
+      path: formData.scriptSource === 'file' ? formData.scriptPath.trim() : undefined,
+      timeout_seconds: formData.scriptTimeoutSeconds,
+      cwd: formData.scriptCwd.trim() || undefined,
+      env,
+    }
+  }
+
+  // 试运行脚本：用假订单上下文真实执行一次，不发消息、不扣库存
+  const handleTestScript = async () => {
+    if (formData.scriptSource === 'inline' && !formData.scriptCode.trim()) {
+      addToast({ type: 'warning', message: '请先填写脚本代码' })
+      return
+    }
+    if (formData.scriptSource === 'file' && !formData.scriptPath.trim()) {
+      addToast({ type: 'warning', message: '请先填写脚本文件路径' })
+      return
+    }
+    setTesting(true)
+    setTestResult(null)
+    try {
+      const result = await testScript({
+        card_id: isEditMode ? cardId : null,
+        script_config: buildScriptConfig(),
+      })
+      setTestResult(result)
+    } catch {
+      addToast({ type: 'error', message: '试运行失败，请检查网络或稍后重试' })
+    } finally {
+      setTesting(false)
+    }
+  }
+
   // 提交表单
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault()
@@ -278,7 +372,7 @@ export function CardFormModal({ cardId, initialData, onClose, onSaved }: CardFor
     try {
       const cardData: Partial<CardData> = {
         name: formData.name.trim(),
-        type: formData.type as 'api' | 'text' | 'data' | 'image',
+        type: formData.type as 'api' | 'text' | 'data' | 'image' | 'script',
         description: formData.description.trim() || undefined,
         enabled: true,
         delay_seconds: formData.delaySeconds,
@@ -306,6 +400,8 @@ export function CardFormModal({ cardId, initialData, onClose, onSaved }: CardFor
         cardData.text_content = formData.textContent.trim()
       } else if (formData.type === 'data') {
         cardData.data_content = formData.dataContent.trim()
+      } else if (formData.type === 'script') {
+        cardData.script_config = buildScriptConfig()
       }
 
       if (formData.imageUrls.length > 0) {
@@ -508,6 +604,137 @@ export function CardFormModal({ cardId, initialData, onClose, onSaved }: CardFor
                   />
                   <p className="text-xs text-gray-500 mt-1">支持格式：卡号:密码 或 单独的兑换码</p>
                 </div>
+              </div>
+            )}
+
+            {/* 脚本配置 */}
+            {formData.type === 'script' && (
+              <div className="border border-gray-200 dark:border-gray-700 rounded-lg p-4 space-y-4">
+                <div className="flex items-center justify-between">
+                  <h3 className="font-medium text-gray-900 dark:text-white">Python 脚本配置</h3>
+                  <button
+                    type="button"
+                    onClick={handleTestScript}
+                    disabled={testing}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-sm rounded-lg border border-blue-200 dark:border-blue-800 text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-900/30 disabled:opacity-50"
+                  >
+                    {testing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5" />}
+                    试运行
+                  </button>
+                </div>
+
+                <div className="flex gap-4">
+                  <label className="flex items-center gap-2 cursor-pointer text-sm">
+                    <input
+                      type="radio"
+                      checked={formData.scriptSource === 'inline'}
+                      onChange={() => updateField('scriptSource', 'inline')}
+                      className="w-4 h-4"
+                    />
+                    在后台写代码
+                  </label>
+                  <label className="flex items-center gap-2 cursor-pointer text-sm">
+                    <input
+                      type="radio"
+                      checked={formData.scriptSource === 'file'}
+                      onChange={() => updateField('scriptSource', 'file')}
+                      className="w-4 h-4"
+                    />
+                    指定服务器脚本文件
+                  </label>
+                </div>
+
+                {formData.scriptSource === 'inline' ? (
+                  <div>
+                    <label className="input-label">脚本代码</label>
+                    <textarea
+                      value={formData.scriptCode}
+                      onChange={(e) => updateField('scriptCode', e.target.value)}
+                      className="input-ios h-64 font-mono text-sm"
+                      placeholder={`import json, sys
+ctx = json.load(sys.stdin)   # 订单上下文
+print("卡密：" + ctx["order_id"])   # 只把发货内容打印到 stdout`}
+                    />
+                    <div className="text-xs text-slate-500 dark:text-slate-400 mt-1 space-y-1 leading-relaxed">
+                      <p>订单上下文从 <code className="px-1 rounded bg-slate-100 dark:bg-slate-700">stdin</code> 以 JSON 传入，<code className="px-1 rounded bg-slate-100 dark:bg-slate-700">print</code> 到 stdout 的内容就是发货内容，调试信息请写 stderr。</p>
+                      <p>可用字段：order_id / item_id / item_title / buyer_name / buyer_id / seller_name / quantity / index / spec_name / spec_value / order_amount / chat_id / account_id / card_id。</p>
+                      <p>脚本可 <code className="px-1 rounded bg-slate-100 dark:bg-slate-700">import common.core.config</code> 与 <code className="px-1 rounded bg-slate-100 dark:bg-slate-700">common.models.*</code> 自行查库，数据库配置已注入。</p>
+                    </div>
+                  </div>
+                ) : (
+                  <div>
+                    <label className="input-label">脚本文件路径</label>
+                    <input
+                      type="text"
+                      value={formData.scriptPath}
+                      onChange={(e) => updateField('scriptPath', e.target.value)}
+                      className="input-ios font-mono text-sm"
+                      placeholder="scripts/delivery/my_card.py（相对项目根或绝对路径）"
+                    />
+                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                      服务器上的 .py 文件，相对路径以项目根为基准。修改脚本不需要改卡券配置。
+                    </p>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-2 gap-4">
+                  <div>
+                    <label className="input-label">超时时间(秒)</label>
+                    <input
+                      type="number"
+                      value={formData.scriptTimeoutSeconds}
+                      onChange={(e) => updateField('scriptTimeoutSeconds', parseInt(e.target.value) || 10)}
+                      className="input-ios"
+                      min={1}
+                      max={30}
+                    />
+                  </div>
+                  <div>
+                    <label className="input-label">工作目录（选填）</label>
+                    <input
+                      type="text"
+                      value={formData.scriptCwd}
+                      onChange={(e) => updateField('scriptCwd', e.target.value)}
+                      className="input-ios font-mono text-sm"
+                      placeholder="默认项目根目录"
+                    />
+                  </div>
+                </div>
+
+                <details className="text-sm">
+                  <summary className="cursor-pointer text-slate-600 dark:text-slate-300 select-none">环境变量（选填）</summary>
+                  <textarea
+                    value={formData.scriptEnv}
+                    onChange={(e) => updateField('scriptEnv', e.target.value)}
+                    className="input-ios h-20 font-mono text-sm mt-2"
+                    placeholder='{"MY_KEY": "value"}'
+                  />
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                    Python 相关环境变量（PYTHONPATH / PYTHONIOENCODING 等）不允许覆盖。
+                  </p>
+                </details>
+
+                {testResult && (
+                  <div className={`rounded-lg p-3 text-sm ${testResult.success ? 'bg-emerald-50 dark:bg-emerald-900/20' : 'bg-red-50 dark:bg-red-900/20'}`}>
+                    <div className="flex items-center justify-between mb-2">
+                      <span className={testResult.success ? 'text-emerald-700 dark:text-emerald-300 font-medium' : 'text-red-700 dark:text-red-300 font-medium'}>
+                        {testResult.success ? `执行成功（${testResult.elapsed_ms}ms）` : `执行失败：${testResult.message}`}
+                      </span>
+                      <button type="button" onClick={() => setTestResult(null)} className="text-xs text-slate-500 hover:underline">关闭</button>
+                    </div>
+                    {testResult.success && (
+                      <pre className="whitespace-pre-wrap break-all max-h-40 overflow-y-auto text-slate-800 dark:text-slate-200 bg-white/60 dark:bg-black/20 rounded p-2">
+                        {testResult.content}
+                      </pre>
+                    )}
+                    {!testResult.success && testResult.stderr_tail && (
+                      <pre className="whitespace-pre-wrap break-all max-h-40 overflow-y-auto text-red-600 dark:text-red-300 bg-white/60 dark:bg-black/20 rounded p-2 mt-1">
+                        {testResult.stderr_tail}
+                      </pre>
+                    )}
+                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-2">试运行会真实执行脚本，可能产生外部副作用。</p>
+                  </div>
+                )}
               </div>
             )}
 

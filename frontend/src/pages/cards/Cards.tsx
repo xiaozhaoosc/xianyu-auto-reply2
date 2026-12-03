@@ -13,7 +13,7 @@ import {
   Ticket, RefreshCw, Trash2, Search, Power, PowerOff, Image,
   ChevronLeft, ChevronRight, CheckSquare, Square, Edit2, Copy, Eye, Plus, Link
 } from 'lucide-react'
-import { getCards, updateCard, deleteCard, batchDeleteCards, type CardData, type CardPaginatedResult } from '@/api/cards'
+import { getCards, getCard, updateCard, deleteCard, batchDeleteCards, type CardData, type CardPaginatedResult } from '@/api/cards'
 import { useUIStore } from '@/store/uiStore'
 import { useAuthStore } from '@/store/authStore'
 import { PageLoading } from '@/components/common/Loading'
@@ -27,6 +27,7 @@ const cardTypeLabels: Record<string, string> = {
   api: 'API',
   text: '文本',
   data: '批量',
+  script: '脚本',
   image: '图片',
 }
 
@@ -35,6 +36,7 @@ const cardTypeBadge: Record<string, string> = {
   api: 'badge-info',
   text: 'badge-success',
   data: 'badge-warning',
+  script: 'badge-primary',
   image: 'badge-purple',
 }
 
@@ -166,19 +168,42 @@ export function Cards() {
     setShowFormModal(true)
   }
 
+  // 列表接口返回的是精简数据（脚本源码、卡密等内容类大字段不回传），
+  // 编辑/复制/详情前统一拉一次完整详情，否则保存时会把脚本代码覆盖成空。
+  const loadCardDetail = async (card: CardData): Promise<CardData | null> => {
+    if (!card.id) return null
+    try {
+      return await getCard(card.id)
+    } catch {
+      addToast({ type: 'error', message: '加载卡券详情失败，请重试' })
+      return null
+    }
+  }
+
   // 打开编辑弹窗
-  const openEditModal = (card: CardData) => {
-    setEditingCardId(card.id ?? null)
-    setFormInitialData(cardToFormData(card))
+  const openEditModal = async (card: CardData) => {
+    const full = await loadCardDetail(card)
+    if (!full) return
+    setEditingCardId(full.id ?? null)
+    setFormInitialData(cardToFormData(full))
     setShowFormModal(true)
   }
 
   // 打开复制弹窗
-  const openCopyModal = (card: CardData) => {
+  const openCopyModal = async (card: CardData) => {
+    const full = await loadCardDetail(card)
+    if (!full) return
     setEditingCardId(null)
-    setFormInitialData(cardToCopyFormData(card))
+    setFormInitialData(cardToCopyFormData(full))
     setShowFormModal(true)
     addToast({ type: 'info', message: '已复制卡券配置，请填写新的卡券名称' })
+  }
+
+  // 打开详情弹窗
+  const openDetailModal = async (card: CardData) => {
+    const full = await loadCardDetail(card)
+    if (!full) return
+    setDetailCard(full)
   }
 
   // 关闭编辑/复制弹窗
@@ -279,6 +304,7 @@ export function Cards() {
                 <option value="text">文本卡券</option>
                 <option value="api">API卡券</option>
                 <option value="data">批量数据</option>
+                <option value="script">脚本卡券</option>
                 <option value="image">图片卡券</option>
               </select>
             </div>
@@ -414,7 +440,8 @@ export function Cards() {
                             {card.type === 'text' && (card.text_content || '-')}
                             {card.type === 'data' && (card.data_content ? `剩余 ${card.data_content.split('\n').filter((line: string) => line.trim()).length} 条` : '-')}
                             {card.type === 'api' && (card.api_config?.url || '-')}
-                            {!['text', 'data', 'api', 'image'].includes(card.type) && '-'}
+                            {card.type === 'script' && (card.script_config?.path || '内联脚本')}
+                            {!['text', 'data', 'api', 'script', 'image'].includes(card.type) && '-'}
                           </code>
                         )}
                       </td>
@@ -481,7 +508,7 @@ export function Cards() {
                       <td className="sticky right-0 bg-white dark:bg-slate-900">
                         <div className="flex gap-1">
                           <button
-                            onClick={() => setDetailCard(card)}
+                            onClick={() => openDetailModal(card)}
                             className="table-action-btn hover:!bg-blue-50"
                             title="查看明细"
                           >

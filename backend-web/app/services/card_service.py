@@ -11,10 +11,34 @@ from loguru import logger
 
 from common.models.card import Card
 from common.services.card_matcher import CardMatcher
+from common.services.script_delivery import build_script_payload, run_card_script
 from common.utils.response_field import extract_card_api_response_content
 
 
 from common.utils.time_utils import safe_isoformat
+
+
+def _get_script_config_raw(card: Card) -> Any:
+    """读取卡券的 script_config 原文。
+
+    用 __dict__ 直取而不用属性访问：轻量查询（load_only 未选该列）下直接访问
+    会触发异步懒加载并抛 MissingGreenlet，这里宁可返回 None 也不炸列表接口。
+    """
+    return getattr(card, "__dict__", {}).get("script_config")
+
+
+def _parse_script_config_json(raw: Any) -> Any:
+    """把 script_config 的 JSON 文本解析成 dict，解析失败回退原文。"""
+    if not raw:
+        return None
+    if isinstance(raw, (dict, list)):
+        return raw
+    try:
+        return json.loads(raw)
+    except (TypeError, ValueError):
+        return raw
+
+
 class CardService:
     """卡券服务类"""
 
@@ -471,6 +495,7 @@ class CardService:
         card_type: str,
         item_id: Optional[str] = None,
         api_config: Optional[Dict] = None,
+        script_config: Optional[Dict] = None,
         text_content: Optional[str] = None,
         data_content: Optional[str] = None,
         image_url: Optional[str] = None,
@@ -514,6 +539,7 @@ class CardService:
             name=name,
             type=card_type,
             api_config=json.dumps(api_config) if api_config else None,
+            script_config=json.dumps(script_config, ensure_ascii=False) if script_config else None,
             text_content=text_content,
             data_content=data_content,
             image_url=image_url,
@@ -582,8 +608,8 @@ class CardService:
 
         for key, value in kwargs.items():
             if hasattr(card, key):
-                if key == "api_config" and isinstance(value, dict):
-                    value = json.dumps(value)
+                if key in ("api_config", "script_config") and isinstance(value, dict):
+                    value = json.dumps(value, ensure_ascii=False)
                 elif key == "image_urls" and isinstance(value, list):
                     value = json.dumps(value)
                 setattr(card, key, value)
@@ -625,6 +651,7 @@ class CardService:
         name: str,
         card_type: str,
         api_config: Optional[Dict] = None,
+        script_config: Optional[Dict] = None,
         text_content: Optional[str] = None,
         data_content: Optional[str] = None,
         image_url: Optional[str] = None,
@@ -662,6 +689,7 @@ class CardService:
             name=name,
             type=card_type,
             api_config=json.dumps(api_config) if api_config else None,
+            script_config=json.dumps(script_config, ensure_ascii=False) if script_config else None,
             text_content=text_content,
             data_content=data_content,
             image_url=image_url,
@@ -759,6 +787,8 @@ class CardService:
             except json.JSONDecodeError:
                 api_config = card.api_config
 
+        script_config = _parse_script_config_json(_get_script_config_raw(card))
+
         image_urls = None
         if card.image_urls:
             try:
@@ -786,6 +816,7 @@ class CardService:
             "spec_name": card.spec_name,
             "spec_value": card.spec_value,
             "api_config": api_config,
+            "script_config": script_config,
             "text_content": card.text_content,
             "data_content": card.data_content,
             "image_url": card.image_url,
@@ -833,6 +864,19 @@ class CardService:
             except json.JSONDecodeError:
                 api_config = card.api_config
 
+        # 列表页只暴露摘要：内联脚本源码可达 128KB，逐条回传会拖垮列表接口。
+        raw_script_config = _parse_script_config_json(_get_script_config_raw(card))
+        script_config = None
+        if isinstance(raw_script_config, dict):
+            script_config = {
+                "source": raw_script_config.get("source") or "inline",
+                "path": raw_script_config.get("path") or "",
+                "timeout_seconds": raw_script_config.get("timeout_seconds"),
+                "has_code": bool(raw_script_config.get("code")),
+            }
+        elif raw_script_config:
+            script_config = {"source": "inline", "path": "", "timeout_seconds": None, "has_code": True}
+
         image_urls = None
         if card.image_urls:
             try:
@@ -860,6 +904,7 @@ class CardService:
             "spec_name": card.spec_name,
             "spec_value": card.spec_value,
             "api_config": api_config,
+            "script_config": script_config,
             "text_content": card.text_content,
             "data_content": card.data_content,
             "image_url": card.image_url,
@@ -991,7 +1036,30 @@ class CardService:
             elif card.type == "api":
                 # API类型需要调用外部接口
                 return await self._call_card_api(card)
-            
+            elif card.type == "script":
+                # 脚本类型：用假订单上下文真实执行一次，仅用于后台预览
+                result = await run_card_script(
+                    _get_script_config_raw(card),
+                    build_script_payload(
+                        {
+                            "order_id": f"PREVIEW-{card.id}",
+                            "item_id": card.item_id or "",
+                            "item_title": "预览商品",
+                            "buyer_name": "预览买家",
+                            "buyer_id": "preview",
+                            "seller_name": "预览卖家",
+                        },
+                        card_id=card.id,
+                        card_name=card.name,
+                    ),
+                    card_id=card.id,
+                    use_cache=False,
+                )
+                if not result.ok:
+                    logger.warning(f"预览脚本卡券 {card_id} 失败: {result.message}")
+                    return None
+                return result.content
+
             return None
             
         except Exception as e:

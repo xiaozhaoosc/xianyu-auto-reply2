@@ -11,6 +11,7 @@ const cardTypeLabels: Record<string, string> = {
   api: 'API',
   text: '文本',
   data: '批量',
+  script: '脚本',
   image: '图片',
 }
 
@@ -109,6 +110,29 @@ export function CardDetailModal({ card, onClose, zIndex = 60 }: CardDetailModalP
               )}
               {card.api_config.response_field && (
                 <DetailRow label="响应取值字段" value={card.api_config.response_field} />
+              )}
+            </div>
+          )}
+
+          {/* 脚本配置 */}
+          {card.type === 'script' && card.script_config && (
+            <div className="border border-gray-200 dark:border-gray-700 rounded-lg p-3 space-y-2">
+              <h3 className="font-medium text-gray-900 dark:text-white">脚本配置</h3>
+              <DetailRow label="脚本来源" value={card.script_config.source === 'file' ? '服务器文件' : '内联代码'} />
+              <DetailRow label="超时时间" value={`${card.script_config.timeout_seconds || 10} 秒`} />
+              {card.script_config.path && (
+                <DetailRow label="脚本路径" value={card.script_config.path} />
+              )}
+              {card.script_config.cwd && (
+                <DetailRow label="工作目录" value={card.script_config.cwd} />
+              )}
+              {card.script_config.code && (
+                <div>
+                  <span className="text-gray-500 dark:text-gray-400 font-medium">脚本代码：</span>
+                  <pre className="mt-1 max-h-40 overflow-y-auto whitespace-pre-wrap break-all text-xs bg-gray-50 dark:bg-gray-800 rounded p-2">
+                    {card.script_config.code}
+                  </pre>
+                </div>
               )}
             </div>
           )}

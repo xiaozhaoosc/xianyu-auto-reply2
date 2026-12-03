@@ -8,7 +8,7 @@ export interface CardData {
   id?: number
   item_id?: string  // 关联商品ID
   name: string
-  type: 'api' | 'text' | 'data' | 'image'
+  type: 'api' | 'text' | 'data' | 'image' | 'script'
   description?: string
   enabled?: boolean
   delay_seconds?: number
@@ -32,6 +32,17 @@ export interface CardData {
   }
   text_content?: string
   data_content?: string
+  // 脚本类型卡券配置：source=inline 用 code，source=file 用 path
+  script_config?: {
+    source: 'inline' | 'file'
+    code?: string
+    path?: string
+    timeout_seconds?: number
+    python?: string
+    cwd?: string
+    env?: Record<string, string>
+    output_mode?: string
+  }
   image_url?: string
   image_urls?: string[]  // 多图片URL列表，最多3张
   created_at?: string
@@ -199,4 +210,25 @@ export const updateItemCards = (
 // 批量清空商品的卡券关联关系（不删除卡券本身）
 export const batchClearItemRelations = (itemIds: string[]): Promise<ApiResponse> => {
   return post(`${CARD_PREFIX}/batch-clear-item-relations`, { item_ids: itemIds })
+}
+
+// 脚本试运行结果
+export interface TestScriptResult {
+  success: boolean
+  content: string | null
+  message: string
+  error_kind: string | null
+  stderr_tail: string
+  exit_code: number | null
+  elapsed_ms: number
+}
+
+// 试运行脚本卡券（用假订单上下文真实执行一次，不发消息、不扣库存）
+export const testScript = (payload: {
+  card_id?: number | null
+  script_config: NonNullable<CardData['script_config']>
+  context?: Record<string, string>
+  timeout_seconds?: number
+}): Promise<TestScriptResult> => {
+  return post(`${CARD_PREFIX}/test-script`, payload)
 }

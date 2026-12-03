@@ -1,9 +1,11 @@
 """卡券管理路由"""
 from __future__ import annotations
 
+import time
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
+from loguru import logger
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -14,6 +16,13 @@ from common.utils.auth_scope import resolve_owner_scope
 from common.utils.local_image_upload import ImageUploadError, save_uploaded_image
 from app.services.card_service import CardService
 from app.services.selectable_card_service import SelectableCardService
+from common.services.script_delivery import (
+    ScriptConfigError,
+    build_script_payload,
+    parse_script_config,
+    run_card_script,
+    validate_script_config,
+)
 
 router = APIRouter(tags=["cards"])
 
@@ -26,7 +35,7 @@ CARD_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 class CardCreate(BaseModel):
     item_id: Optional[str] = None  # 关联商品ID
     name: str
-    type: str  # 'api' | 'text' | 'data' | 'image'
+    type: str  # 'api' | 'text' | 'data' | 'image' | 'script'
     description: Optional[str] = None
     enabled: Optional[bool] = True
     delay_seconds: Optional[int] = 0
@@ -40,6 +49,7 @@ class CardCreate(BaseModel):
     spec_name: Optional[str] = None
     spec_value: Optional[str] = None
     api_config: Optional[Dict[str, Any]] = None
+    script_config: Optional[Dict[str, Any]] = None  # 脚本类型卡券配置（Python 源码或文件路径）
     text_content: Optional[str] = None
     data_content: Optional[str] = None
     image_url: Optional[str] = None
@@ -63,6 +73,7 @@ class CardUpdate(BaseModel):
     spec_name: Optional[str] = None
     spec_value: Optional[str] = None
     api_config: Optional[Dict[str, Any]] = None
+    script_config: Optional[Dict[str, Any]] = None  # 脚本类型卡券配置（Python 源码或文件路径）
     text_content: Optional[str] = None
     data_content: Optional[str] = None
     image_url: Optional[str] = None
@@ -71,6 +82,40 @@ class CardUpdate(BaseModel):
 
 class BatchDeleteRequest(BaseModel):
     ids: List[int]
+
+
+class TestScriptRequest(BaseModel):
+    """脚本试运行请求（用假订单上下文真实执行一次脚本）。"""
+    card_id: Optional[int] = None  # 仅用于归属校验与日志
+    script_config: Dict[str, Any]
+    context: Optional[Dict[str, Any]] = None
+    timeout_seconds: Optional[int] = None
+
+
+# 脚本试运行限流：这是「任意代码执行」入口，必须防被当成跳板反复打。
+_SCRIPT_TEST_RATE_LIMIT = 6
+_SCRIPT_TEST_RATE_WINDOW_SECONDS = 60.0
+_script_test_hits: Dict[int, List[float]] = {}
+
+
+def _check_script_test_rate(user_id: int) -> bool:
+    """进程内滑动窗口限流（每用户每分钟 6 次）。"""
+    now = time.monotonic()
+    hits = _script_test_hits.setdefault(user_id, [])
+    hits[:] = [hit for hit in hits if now - hit < _SCRIPT_TEST_RATE_WINDOW_SECONDS]
+    if len(hits) >= _SCRIPT_TEST_RATE_LIMIT:
+        return False
+    hits.append(now)
+    return True
+
+
+def _script_config_with_timeout(script_config: Dict[str, Any], timeout_seconds: Optional[int]) -> Dict[str, Any]:
+    """把试运行传入的超时覆盖到配置里（不修改调用方对象）。"""
+    if not timeout_seconds:
+        return dict(script_config)
+    merged = dict(script_config)
+    merged["timeout_seconds"] = timeout_seconds
+    return merged
 
 
 class BatchSaveCardRequest(BaseModel):
@@ -91,6 +136,7 @@ class BatchSaveCardRequest(BaseModel):
     spec_name: Optional[str] = None
     spec_value: Optional[str] = None
     api_config: Optional[Dict[str, Any]] = None
+    script_config: Optional[Dict[str, Any]] = None  # 脚本类型卡券配置（Python 源码或文件路径）
     text_content: Optional[str] = None
     data_content: Optional[str] = None
     image_url: Optional[str] = None
@@ -152,6 +198,17 @@ def _validate_card_payload(data: Any, *, validate_fee_payer: bool = True) -> Opt
 
     if data.image_urls and len(data.image_urls) > 3:
         return "最多只能上传3张图片"
+
+    # 脚本类型：来源、代码语法、超时、文件路径在这里统一拦截，
+    # 避免脏配置落库后在发货时才失败（发货失败要等下一轮补发货）。
+    if getattr(data, "type", None) == "script":
+        script_config = getattr(data, "script_config", None)
+        if not isinstance(script_config, dict):
+            return "脚本类型卡券必须提供脚本配置"
+        try:
+            validate_script_config(parse_script_config(script_config))
+        except ScriptConfigError as exc:
+            return f"脚本配置无效：{exc}"
 
     if validate_fee_payer:
         if data.is_dockable and not data.fee_payer:
@@ -254,6 +311,7 @@ async def create_card(
             name=card_data.name,
             card_type=card_data.type,
             api_config=card_data.api_config,
+            script_config=card_data.script_config,
             text_content=card_data.text_content,
             data_content=card_data.data_content,
             image_url=card_data.image_url,
@@ -275,6 +333,73 @@ async def create_card(
         raise HTTPException(status_code=400, detail=str(e))
     
     return {"id": card_id, "message": "卡券创建成功"}
+
+
+@router.post("/test-script")
+async def test_script(
+    request: TestScriptRequest,
+    current_user: User = Depends(deps.get_current_active_user),
+    card_service: CardService = Depends(get_card_service),
+):
+    """试运行脚本卡券：用假订单上下文真实执行一次，返回 stdout 内容。
+
+    不发送任何消息、不写订单、不扣库存。仅用于商家在保存前确认脚本能跑通。
+    """
+    if not _check_script_test_rate(current_user.id):
+        raise HTTPException(status_code=429, detail="试运行过于频繁，每分钟最多 6 次，请稍后再试")
+
+    if request.card_id is not None:
+        user_id, _ = resolve_owner_scope(current_user)
+        card = await card_service.get_card_by_id(request.card_id, user_id)
+        if not card:
+            raise HTTPException(status_code=404, detail="卡券不存在")
+
+    script_config = _script_config_with_timeout(request.script_config, request.timeout_seconds)
+    try:
+        validate_script_config(parse_script_config(script_config))
+    except ScriptConfigError as exc:
+        raise HTTPException(status_code=400, detail=f"脚本配置无效：{exc}")
+
+    default_context = {
+        "order_id": f"TEST-{int(time.time())}",
+        "item_id": "TEST-ITEM",
+        "item_title": "测试商品",
+        "buyer_name": "测试买家",
+        "buyer_id": "test-buyer",
+        "seller_name": current_user.username or "测试卖家",
+    }
+    if request.context:
+        default_context.update({key: value for key, value in request.context.items() if value is not None})
+
+    # 审计留痕：谁在什么时候试跑了哪张卡券的脚本
+    logger.warning(
+        "卡券脚本试运行 user_id={} card_id={} source={} path={}",
+        current_user.id,
+        request.card_id,
+        script_config.get("source"),
+        script_config.get("path") or "",
+    )
+
+    result = await run_card_script(
+        script_config,
+        build_script_payload(
+            default_context,
+            card_id=request.card_id,
+            card_name="试运行",
+        ),
+        card_id=request.card_id,
+        use_cache=False,
+    )
+
+    return {
+        "success": result.ok,
+        "content": result.content,
+        "message": result.message,
+        "error_kind": result.error_kind,
+        "stderr_tail": result.stderr_tail,
+        "exit_code": result.exit_code,
+        "elapsed_ms": result.elapsed_ms,
+    }
 
 
 @router.get("/{card_id}")
@@ -451,6 +576,7 @@ async def batch_save_card(
             name=request.name,
             card_type=request.type,
             api_config=request.api_config,
+            script_config=request.script_config,
             text_content=request.text_content,
             data_content=request.data_content,
             image_url=request.image_url,

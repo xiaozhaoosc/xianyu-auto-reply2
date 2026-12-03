@@ -43,6 +43,7 @@ const cardTypeLabels: Record<string, string> = {
   api: 'API',
   text: '文本',
   data: '批量',
+  script: '脚本',
   image: '图片',
   yifan_api: '亦凡API',
 }

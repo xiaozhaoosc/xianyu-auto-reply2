@@ -34,6 +34,7 @@ from common.db.payment_schema import ensure_payment_schema
 from common.db.item_query_indexes import ensure_item_query_indexes
 from common.db.api_keyword_schema import ensure_api_keyword_schema
 from common.db.notification_schema import ensure_notification_schema
+from common.db.card_schema import ensure_card_schema
 from common.db.session import async_engine, async_session_maker
 from common.services.notification_types import NOTIFICATION_TYPE_DICTIONARY
 from common.utils.time_utils import get_beijing_now_naive
@@ -744,7 +745,7 @@ class DatabaseInitializer:
                 user_id BIGINT NOT NULL COMMENT '所属用户ID',
                 item_id VARCHAR(64) COMMENT '关联商品ID',
                 name VARCHAR(255) NOT NULL COMMENT '卡券名称',
-                type VARCHAR(50) NOT NULL COMMENT '卡券类型(api/text/data/image)',
+                type VARCHAR(50) NOT NULL COMMENT '卡券类型(api/text/data/image/script)',
                 description TEXT COMMENT '卡券描述',
                 enabled TINYINT(1) DEFAULT 1 COMMENT '是否启用',
                 delay_seconds INT DEFAULT 0 COMMENT '延迟秒数',
@@ -757,6 +758,7 @@ class DatabaseInitializer:
                 spec_name VARCHAR(255) COMMENT '规格名称',
                 spec_value VARCHAR(255) COMMENT '规格值',
                 api_config TEXT COMMENT 'API配置(JSON)',
+                script_config TEXT COMMENT '脚本配置(JSON)',
                 text_content TEXT COMMENT '文本内容',
                 data_content TEXT COMMENT '数据内容',
                 image_url VARCHAR(512) COMMENT '图片URL',
@@ -2555,6 +2557,10 @@ class DatabaseInitializer:
                     # API关键词配置供自动回复执行，表结构与中文字典统一幂等补齐。
                     async with ddl_connection() as conn:
                         await ensure_api_keyword_schema(conn)
+
+                    # 卡券表缺失字段自检（脚本类型需要 script_config），新列可空，对存量无影响。
+                    async with ddl_connection() as conn:
+                        await ensure_card_schema(conn)
 
                     # 2. 创建默认管理员用户
                     await self.create_default_admin()

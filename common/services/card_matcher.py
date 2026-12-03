@@ -615,6 +615,15 @@ class CardMatcher:
             except (json.JSONDecodeError, TypeError):
                 image_urls = None
 
+        # 解析 script_config JSON（脚本类型卡券）；用 __dict__ 取值避免轻量查询下触发异步懒加载
+        raw_script_config = getattr(card, "__dict__", {}).get("script_config")
+        script_config = None
+        if raw_script_config:
+            try:
+                script_config = json.loads(raw_script_config)
+            except (json.JSONDecodeError, TypeError):
+                script_config = raw_script_config
+
         return {
             "id": card.id,
             "user_id": card.user_id,
@@ -630,6 +639,7 @@ class CardMatcher:
             "spec_name": card.spec_name,
             "spec_value": card.spec_value,
             "api_config": api_config,
+            "script_config": script_config,
             "text_content": card.text_content,
             "data_content": card.data_content,
             "image_url": card.image_url,

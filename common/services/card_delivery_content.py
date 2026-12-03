@@ -2,9 +2,10 @@
 卡券发货内容获取服务（公共版）
 
 功能：
-1. 按卡券类型（text/data/api/image）统一生成发货内容
+1. 按卡券类型（text/data/api/script/image）统一生成发货内容
 2. API 类型卡券的 HTTP 拉取（含动态参数替换与重试）
-3. 提供给提货接口（backend-web）按对接卡券取内容使用
+3. 脚本类型卡券的子进程执行（stdin 传上下文、stdout 取内容）
+4. 提供给提货接口（backend-web）按对接卡券取内容使用
 
 说明：
     自动发货（websocket 服务）有自己的一套带 IM 上下文的取卡流程，
@@ -29,6 +30,7 @@ from common.services.delivery_utils import (
     recursive_replace_params,
     replace_order_context_variables,
 )
+from common.services.script_delivery import build_script_payload, run_card_script
 from common.utils.response_field import extract_card_api_response_content
 
 # API 取卡最大重试次数
@@ -230,6 +232,21 @@ async def build_delivery_content(
         if text_content is None:
             logger.warning(f"卡券 {card.id} API 获取内容失败，提货失败")
             return None
+    elif card_type == 'script':
+        # 脚本类型：独立子进程执行，stdout 即发货内容
+        script_result = await run_card_script(
+            getattr(card, "__dict__", {}).get("script_config"),
+            build_script_payload(
+                context,
+                card_id=card.id,
+                card_name=card.name,
+            ),
+            card_id=card.id,
+        )
+        if not script_result.ok:
+            logger.warning(f"卡券 {card.id} 脚本执行失败，提货失败: {script_result.message}")
+            return None
+        text_content = script_result.content
     elif card_type == 'image':
         # 图片类型本身无文字内容，下方统一处理图片URL拼接
         text_content = None

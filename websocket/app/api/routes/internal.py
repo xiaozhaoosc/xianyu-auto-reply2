@@ -31,6 +31,7 @@ from common.services.risk_control_log_query_service import (
     check_account_processing_risk_control_log,
     get_account_risk_control_lock,
 )
+from common.services.script_delivery import build_script_payload, run_card_script
 from common.services.token_renewal_cache_service import (
     delete_token_cache,
     mark_token_cache_expired,
@@ -1339,7 +1340,7 @@ async def _agree_pickup_deliver_impl(xianyu_live, order_no: str):
         return {"success": False, "code": 200, "message": card_err, "data": None}
 
     card_type = card.get('type')
-    if card_type not in ('text', 'data', 'image', 'api'):
+    if card_type not in ('text', 'data', 'image', 'api', 'script'):
         return {"success": False, "code": 200, "message": f"不支持的卡券类型：{card_type}，请联系卖家", "data": None}
 
     # 多数量：text/image 固定内容退化为 1；其余按商品「多数量发货」开关决定
@@ -1985,7 +1986,7 @@ async def _deliver_order_impl(request: DeliverOrderRequest):
             logger.info(f"【内部API】订单 {request.order_no} 多数量发货: quantity={quantity}, card_type={card.type}")
 
         # 不支持的卡券类型直接拒绝
-        if card.type not in ('text', 'data', 'image', 'api'):
+        if card.type not in ('text', 'data', 'image', 'api', 'script'):
             logger.error(f"【内部API】不支持的卡券类型: {card.type}")
             return {
                 "success": False,
@@ -2097,6 +2098,36 @@ async def _deliver_order_impl(request: DeliverOrderRequest):
                     )
                     logger.warning(f"【内部API】{early_break_reason}")
                     break
+            elif card.type == 'script':
+                # 脚本类型：每张执行一次（脚本可按 index/quantity 生成第 N 份内容）
+                script_result = await run_card_script(
+                    getattr(card, "__dict__", {}).get("script_config"),
+                    build_script_payload(
+                        _order_context,
+                        quantity=quantity,
+                        index=i + 1,
+                        account_id=account_id,
+                        chat_id=request.chat_id,
+                        card_id=card.id,
+                        card_name=card.name,
+                    ),
+                    card_id=card.id,
+                )
+                if not script_result.ok:
+                    if not raw_contents:
+                        logger.error(f"【内部API】脚本执行失败: {script_result.message}")
+                        return {
+                            "success": False,
+                            "code": 500,
+                            "message": f"脚本执行失败: {script_result.message}",
+                            "data": None
+                        }
+                    early_break_reason = (
+                        f"脚本中途失败：第 {i+1}/{quantity} 张未获取到内容（{script_result.message}）"
+                    )
+                    logger.warning(f"【内部API】{early_break_reason}")
+                    break
+                content = script_result.content
 
             if not content:
                 continue

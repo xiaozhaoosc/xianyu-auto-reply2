@@ -27,7 +27,7 @@ class Card(Base):
     user_id: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True, comment='所属用户ID')
     item_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True, comment='关联商品ID')  # 关联商品ID
     name: Mapped[str] = mapped_column(String(255), nullable=False, comment='卡券名称')
-    type: Mapped[str] = mapped_column(String(50), nullable=False, comment='卡券类型(api/text/data/image)')  # api, text, data, image
+    type: Mapped[str] = mapped_column(String(50), nullable=False, comment='卡券类型(api/text/data/image/script)')  # api, text, data, image, script
     description: Mapped[Optional[str]] = mapped_column(Text, nullable=True, comment='卡券描述')
     enabled: Mapped[bool] = mapped_column(Boolean, default=True, comment='是否启用')
     delay_seconds: Mapped[int] = mapped_column(Integer, default=0, comment='延迟秒数')
@@ -48,6 +48,7 @@ class Card(Base):
 
     # 根据类型存储不同内容
     api_config: Mapped[Optional[str]] = mapped_column(Text, nullable=True, comment='API配置(JSON)')  # JSON 格式
+    script_config: Mapped[Optional[str]] = mapped_column(Text, nullable=True, comment='脚本配置(JSON)')  # 脚本类型卡券：Python 源码或文件路径
     text_content: Mapped[Optional[str]] = mapped_column(LONGTEXT, nullable=True, comment='文本卡券内容')  # 文本卡券内容，使用 LONGTEXT 存储超大内容
     data_content: Mapped[Optional[str]] = mapped_column(LONGTEXT, nullable=True, comment='批量数据（卡密）内容')  # 批量数据（卡密）内容，使用 LONGTEXT 存储超大内容
     image_url: Mapped[Optional[str]] = mapped_column(String(512), nullable=True, comment='图片URL')

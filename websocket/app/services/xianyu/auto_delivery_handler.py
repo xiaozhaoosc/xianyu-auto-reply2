@@ -27,6 +27,7 @@ from app.services.xianyu.delivery_precheck import DeliveryPrecheckMixin
 from app.services.xianyu.yifan_api_handler import YifanApiHandler
 from common.db.compat import db_manager
 from common.services.order_service import OrderDetailService
+from common.services.script_delivery import build_script_payload, run_card_script
 from common.utils.fish_nick_utils import get_buyer_fish_nick
 from common.utils.response_field import extract_card_api_response_content
 from common.utils.xianyu_utils import trans_cookies
@@ -2323,6 +2324,7 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
                 'card_image_url': card.get('image_url'),
                 'card_image_urls': card.get('image_urls'),  # 多图片URL列表
                 'card_api_config': card.get('api_config'),
+                'card_script_config': card.get('script_config'),
                 'card_delay_seconds': card.get('delay_seconds', 0),
                 'use_no_logistics_form': bool(card.get('use_no_logistics_form', False)),
                 'card_description': card.get('description'),
@@ -2512,45 +2514,13 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
                 delivery_content = None
                 text_content = None  # 文字内容
 
-                # 根据卡券类型处理发货内容
-                if rule['card_type'] == 'api':
-                    # API类型：调用API获取内容，传入订单和商品信息用于动态参数替换
-                    text_content = await self._get_api_card_content(rule, order_id, item_id, send_user_id, spec_name, spec_value, chat_id=chat_id, send_user_name=send_user_name)
-                    if text_content is None:
-                        self._last_delivery_fail_reason = f"获取API卡券内容失败: 卡券ID={rule['card_id']}, 名称={rule['card_name']}"
-                        logger.warning(self._last_delivery_fail_reason)
-                        return None
-
-                elif rule['card_type'] == 'yifan_api':
-                    # 亦凡卡劵API类型：调用亦凡API获取内容
-                    text_content = await self._get_yifan_api_card_content(rule, order_id, item_id, send_user_id, chat_id)
-                    if text_content is None:
-                        self._last_delivery_fail_reason = f"获取亦凡API卡券内容失败: 卡券ID={rule['card_id']}, 名称={rule['card_name']}"
-                        logger.warning(self._last_delivery_fail_reason)
-                        return None
-
-                elif rule['card_type'] == 'text':
-                    # 固定文字类型：直接使用文字内容
-                    text_content = rule.get('card_text_content')
-
-                elif rule['card_type'] == 'data':
-                    # 批量数据类型：获取并消费第一条数据
-                    text_content = db_manager.consume_batch_data(rule['card_id'])
-                    if text_content is None:
-                        self._last_delivery_fail_reason = f"批量卡券数据已用完或获取失败: 卡券ID={rule['card_id']}, 名称={rule['card_name']}"
-                        logger.warning(self._last_delivery_fail_reason)
-                        return None
-
-                elif rule['card_type'] == 'image':
-                    # 图片类型：文字内容为空，只发送图片
-                    text_content = None
-
                 # 检查是否有图片需要发送（所有卡券类型都可以配置图片）
                 image_urls = rule.get('card_image_urls') or []
                 single_image_url = rule.get('card_image_url')
                 card_description = rule.get('card_description', '')
 
-                # 构建订单上下文变量（用于备注中的变量替换）
+                # 构建订单上下文变量（备注变量替换 / 脚本 stdin / API 参数共用）
+                # 必须在类型分支之前准备好：script 类型需要把上下文写进 stdin。
                 # 尝试从数据库获取真实商品标题
                 real_item_title = item_title or ''
                 if not real_item_title or real_item_title == '待获取商品信息':
@@ -2582,7 +2552,62 @@ class AutoDeliveryHandler(DeliveryPrecheckMixin):
                     'buyer_id': send_user_id or '',
                     'seller_name': seller_name,
                 }
-                
+
+                # 根据卡券类型处理发货内容
+                if rule['card_type'] == 'api':
+                    # API类型：调用API获取内容，传入订单和商品信息用于动态参数替换
+                    text_content = await self._get_api_card_content(rule, order_id, item_id, send_user_id, spec_name, spec_value, chat_id=chat_id, send_user_name=send_user_name)
+                    if text_content is None:
+                        self._last_delivery_fail_reason = f"获取API卡券内容失败: 卡券ID={rule['card_id']}, 名称={rule['card_name']}"
+                        logger.warning(self._last_delivery_fail_reason)
+                        return None
+
+                elif rule['card_type'] == 'yifan_api':
+                    # 亦凡卡劵API类型：调用亦凡API获取内容
+                    text_content = await self._get_yifan_api_card_content(rule, order_id, item_id, send_user_id, chat_id)
+                    if text_content is None:
+                        self._last_delivery_fail_reason = f"获取亦凡API卡券内容失败: 卡券ID={rule['card_id']}, 名称={rule['card_name']}"
+                        logger.warning(self._last_delivery_fail_reason)
+                        return None
+
+                elif rule['card_type'] == 'script':
+                    # 脚本类型：独立子进程执行，stdin=订单上下文，stdout=发货内容
+                    script_result = await run_card_script(
+                        rule.get('card_script_config'),
+                        build_script_payload(
+                            order_context,
+                            account_id=self.cookie_id,
+                            chat_id=chat_id,
+                            card_id=rule.get('card_id'),
+                            card_name=rule.get('card_name'),
+                        ),
+                        card_id=rule.get('card_id'),
+                    )
+                    if not script_result.ok:
+                        self._last_delivery_fail_reason = (
+                            f"脚本卡券执行失败: 卡券ID={rule['card_id']}, 名称={rule['card_name']}, "
+                            f"原因={script_result.message}"
+                        )
+                        logger.warning(self._last_delivery_fail_reason)
+                        return None
+                    text_content = script_result.content
+
+                elif rule['card_type'] == 'text':
+                    # 固定文字类型：直接使用文字内容
+                    text_content = rule.get('card_text_content')
+
+                elif rule['card_type'] == 'data':
+                    # 批量数据类型：获取并消费第一条数据
+                    text_content = db_manager.consume_batch_data(rule['card_id'])
+                    if text_content is None:
+                        self._last_delivery_fail_reason = f"批量卡券数据已用完或获取失败: 卡券ID={rule['card_id']}, 名称={rule['card_name']}"
+                        logger.warning(self._last_delivery_fail_reason)
+                        return None
+
+                elif rule['card_type'] == 'image':
+                    # 图片类型：文字内容为空，只发送图片
+                    text_content = None
+
                 # 构建发货内容
                 # 格式: __DELIVERY_WITH_IMAGES__卡券ID|图片数量|图片URL1|图片URL2|...|文字内容
                 # 如果没有图片，则直接返回文字内容

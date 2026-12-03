@@ -128,6 +128,7 @@ def should_add_to_cooldown(error_message: str) -> bool:
         'unavailable',
         '无法获取订单状态',  # check_can_ship返回的错误，通常是令牌过期导致
         'api请求失败',  # API调用失败，可能是临时性问题
+        '脚本',  # 脚本卡券执行失败（超时/退出码非0/临时故障），进入冷却避免每轮重跑
     ]
     
     for keyword in temp_errors:
