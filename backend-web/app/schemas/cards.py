@@ -8,7 +8,7 @@ from pydantic import BaseModel
 class CardCreate(BaseModel):
     item_id: Optional[str] = None  # 关联商品ID
     name: str
-    type: str  # 'api' | 'text' | 'data' | 'image'
+    type: str  # 'api' | 'text' | 'data' | 'image' | 'script'
     description: Optional[str] = None
     enabled: Optional[bool] = True
     delay_seconds: Optional[int] = 0
@@ -22,6 +22,7 @@ class CardCreate(BaseModel):
     spec_name: Optional[str] = None
     spec_value: Optional[str] = None
     api_config: Optional[Dict[str, Any]] = None
+    script_config: Optional[Dict[str, Any]] = None  # 脚本类型卡券：Python 源码或文件路径
     text_content: Optional[str] = None
     data_content: Optional[str] = None
     image_url: Optional[str] = None
@@ -45,6 +46,7 @@ class CardUpdate(BaseModel):
     spec_name: Optional[str] = None
     spec_value: Optional[str] = None
     api_config: Optional[Dict[str, Any]] = None
+    script_config: Optional[Dict[str, Any]] = None  # 脚本类型卡券：Python 源码或文件路径
     text_content: Optional[str] = None
     data_content: Optional[str] = None
     image_url: Optional[str] = None
@@ -73,6 +75,7 @@ class BatchSaveCardRequest(BaseModel):
     spec_name: Optional[str] = None
     spec_value: Optional[str] = None
     api_config: Optional[Dict[str, Any]] = None
+    script_config: Optional[Dict[str, Any]] = None  # 脚本类型卡券：Python 源码或文件路径
     text_content: Optional[str] = None
     data_content: Optional[str] = None
     image_url: Optional[str] = None
