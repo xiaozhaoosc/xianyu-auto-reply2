@@ -1,4 +1,4 @@
-"""
+﻿"""
 Goofish 定时采集路由模块
 
 提供 Goofish 定时采集任务的 CRUD、启动/停止、立即执行接口
@@ -6,22 +6,25 @@ Goofish 定时采集路由模块
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 from loguru import logger
 from pydantic import BaseModel, Field
 from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_current_active_user, get_db_session as get_db
-from app.services.goofish_crawler import get_goofish_crawl_manager
+from app.api.deps import get_browser_search_user_id, get_current_active_user, get_db_session as get_db
+from app.services.goofish_crawler import GoofishRunOnceResult, get_goofish_crawl_manager
+from app.services.websocket_client import websocket_client
 from common.models.goofish_crawl_item import GoofishCrawlItem
 from common.models.goofish_crawl_job import GoofishCrawlJob
 from common.models.user import User
+from common.schemas.browser_search import FetchItemsByIdRequest, FetchItemsBySellerRequest
 from common.schemas.common import ApiResponse
-
+from common.utils.async_cleanup import complete_before_cancellation
+from common.utils.rate_limit_message import normalize_rate_limit_message
+from common.utils.request_disconnect import run_until_disconnected
 from common.utils.time_utils import safe_isoformat
 router = APIRouter(prefix="/goofish/crawler", tags=["Goofish定时采集"])
 goofish_crawl_manager = get_goofish_crawl_manager()
@@ -92,7 +95,7 @@ async def list_jobs(
                 "enabled": job.enabled,
                 "running": job.id in running_job_ids,
                 "last_run_at": safe_isoformat(job.last_run_at),
-                "last_error": job.last_error,
+                "last_error": normalize_rate_limit_message(job.last_error),
                 "item_count": item_count,
                 "latest_item_fetched_at": safe_isoformat(latest_fetched),
             })
@@ -126,12 +129,12 @@ async def create_job(
             detail_limit=payload.detail_limit,
             enabled=payload.enabled,
         )
-        db.add(job)
-        await db.commit()
-        await db.refresh(job)
+        job_id = await complete_before_cancellation(
+            goofish_crawl_manager.create_job(db, job), operation="保存 Goofish 采集任务并登记调度",
+        )
         
-        logger.info(f"创建采集任务成功: job_id={job.id}, keyword={payload.keyword}")
-        return {"success": True, "job_id": job.id, "message": "创建成功"}
+        logger.info("创建采集任务成功: job_id={}, keyword={}", job_id, payload.keyword)
+        return {"success": True, "job_id": job_id, "message": "创建成功"}
         
     except Exception as e:
         await db.rollback()
@@ -139,70 +142,33 @@ async def create_job(
         return ApiResponse(success=False, message=f"创建失败: {str(e)}")
 
 
-# ==================== 启动任务 ====================
+async def _change_job_state(job_id: int, user_id: int, enabled: bool) -> ApiResponse:
+    """设置当前用户的采集任务状态并等待调度同步。"""
+    operation = "启动" if enabled else "停止"
+    try:
+        found = await complete_before_cancellation(
+            goofish_crawl_manager.set_job_enabled(job_id=job_id, owner_id=user_id, enabled=enabled),
+            operation=f"{operation} Goofish 采集任务 {job_id}",
+        )
+        if not found:
+            return ApiResponse(success=False, message="任务不存在")
+        logger.info("{} Goofish 采集任务 {}", operation, job_id)
+        return ApiResponse(success=True, message=f"任务已{operation}")
+    except Exception as exc:
+        logger.exception("{} Goofish 采集任务 {} 失败", operation, job_id)
+        return ApiResponse(success=False, message=f"{operation}失败: {exc}")
+
 
 @router.post("/jobs/{job_id}/start")
-async def start_job(
-    job_id: int,
-    current_user: User = Depends(get_current_active_user),
-    db: AsyncSession = Depends(get_db),
-):
-    """启动采集任务（设置enabled=True）"""
-    try:
-        stmt = select(GoofishCrawlJob).where(
-            GoofishCrawlJob.id == job_id,
-            GoofishCrawlJob.owner_id == current_user.id,
-        )
-        result = await db.execute(stmt)
-        job = result.scalar_one_or_none()
-        
-        if not job:
-            return ApiResponse(success=False, message="任务不存在")
+async def start_job(job_id: int, user_id: int = Depends(get_browser_search_user_id)) -> ApiResponse:
+    """启用任务并开始定时采集。"""
+    return await _change_job_state(job_id, user_id, True)
 
-        job.enabled = True
-        await db.commit()
-        goofish_crawl_manager.start_job(job_id=job_id)
-
-        logger.info(f"启动采集任务: job_id={job_id}")
-        return ApiResponse(success=True, message="任务已启动")
-
-    except Exception as e:
-        await db.rollback()
-        logger.error(f"启动采集任务失败: {e}")
-        return ApiResponse(success=False, message=f"启动失败: {str(e)}")
-
-
-# ==================== 停止任务 ====================
 
 @router.post("/jobs/{job_id}/stop")
-async def stop_job(
-    job_id: int,
-    current_user: User = Depends(get_current_active_user),
-    db: AsyncSession = Depends(get_db),
-):
-    """停止采集任务（设置enabled=False）"""
-    try:
-        stmt = select(GoofishCrawlJob).where(
-            GoofishCrawlJob.id == job_id,
-            GoofishCrawlJob.owner_id == current_user.id,
-        )
-        result = await db.execute(stmt)
-        job = result.scalar_one_or_none()
-        
-        if not job:
-            return ApiResponse(success=False, message="任务不存在")
-
-        job.enabled = False
-        await db.commit()
-        await goofish_crawl_manager.stop_job(job_id=job_id)
-
-        logger.info(f"停止采集任务: job_id={job_id}")
-        return ApiResponse(success=True, message="任务已停止")
-
-    except Exception as e:
-        await db.rollback()
-        logger.error(f"停止采集任务失败: {e}")
-        return ApiResponse(success=False, message=f"停止失败: {str(e)}")
+async def stop_job(job_id: int, user_id: int = Depends(get_browser_search_user_id)) -> ApiResponse:
+    """停用定时任务并取消正在进行的自动采集。"""
+    return await _change_job_state(job_id, user_id, False)
 
 
 # ==================== 获取任务状态 ====================
@@ -230,7 +196,7 @@ async def get_job_status(
             "enabled": job.enabled,
             "running": goofish_crawl_manager.is_running(job.id),
             "last_run_at": safe_isoformat(job.last_run_at),
-            "last_error": job.last_error,
+            "last_error": normalize_rate_limit_message(job.last_error),
         }
         
     except Exception as e:
@@ -244,158 +210,20 @@ async def get_job_status(
 @router.post("/jobs/{job_id}/run-once")
 async def run_once_job(
     job_id: int,
-    current_user: User = Depends(get_current_active_user),
-    db: AsyncSession = Depends(get_db),
+    request: Request,
+    user_id: int = Depends(get_browser_search_user_id),
 ):
-    """立即执行一次采集任务"""
-    try:
-        # 查询任务
-        stmt = select(GoofishCrawlJob).where(
-            GoofishCrawlJob.id == job_id,
-            GoofishCrawlJob.owner_id == current_user.id,
-        )
-        result = await db.execute(stmt)
-        job = result.scalar_one_or_none()
-        
-        if not job:
-            return {"success": False, "error": "任务不存在", "upserted": 0, "total": 0}
-        
-        # 查询账号Cookie
-        from common.models.xy_account import XYAccount
-        account_stmt = select(XYAccount).where(XYAccount.account_id == job.cookie_id)
-        account_result = await db.execute(account_stmt)
-        account = account_result.scalar_one_or_none()
-        
-        if not account or not account.cookie:
-            job.last_error = "账号Cookie不可用"
-            await db.commit()
-            return {"success": False, "error": "账号Cookie不可用", "upserted": 0, "total": 0}
-        
-        # 执行采集
-        try:
-            from app.services.compass.goofish_compass import GoofishCompassService, GoofishCompassConfig
-            
-            config = GoofishCompassConfig(
-                headless=not account.show_browser,
-                detail_concurrency=3,
-                navigation_timeout_ms=30000,
-                network_idle_timeout_ms=15000,
-                detail_response_timeout_ms=7000,
-            )
-            
-            service = GoofishCompassService(
-                user_id=str(account.id),
-                cookie_value=account.cookie,
-                config=config,
-            )
-            
-            search_result = await service.search(
-                keyword=job.keyword,
-                start_page=job.start_page,
-                pages=job.pages,
-                page_size=job.page_size,
-                fetch_detail=job.fetch_detail,
-                detail_limit=job.detail_limit,
-            )
-            
-            if search_result.get("error"):
-                job.last_error = search_result["error"]
-                job.last_run_at = datetime.now(timezone.utc)
-                await db.commit()
-                return {
-                    "success": False,
-                    "error": search_result["error"],
-                    "upserted": 0,
-                    "total": 0,
-                }
-            
-            # 保存采集结果
-            items = search_result.get("items", [])
-            upserted = 0
-            
-            for item_data in items:
-                item_id = item_data.get("item_id")
-                if not item_id:
-                    continue
-                
-                # 检查是否已存在
-                existing_stmt = select(GoofishCrawlItem).where(
-                    GoofishCrawlItem.job_id == job.id,
-                    GoofishCrawlItem.item_id == str(item_id),
-                )
-                existing_result = await db.execute(existing_stmt)
-                existing_item = existing_result.scalar_one_or_none()
-                
-                now = datetime.now(timezone.utc)
-                
-                if existing_item:
-                    # 更新现有记录
-                    existing_item.title = item_data.get("title")
-                    existing_item.price = item_data.get("price")
-                    existing_item.area = item_data.get("area")
-                    existing_item.seller_name = item_data.get("seller_name")
-                    existing_item.item_url = item_data.get("item_url")
-                    existing_item.main_image = item_data.get("main_image")
-                    existing_item.publish_time = item_data.get("publish_time")
-                    existing_item.want_count = item_data.get("want_count")
-                    existing_item.view_count = item_data.get("view_count")
-                    existing_item.description = item_data.get("description")
-                    existing_item.detail_error = item_data.get("detail_error")
-                    existing_item.fetched_at = now
-                else:
-                    # 创建新记录
-                    new_item = GoofishCrawlItem(
-                        job_id=job.id,
-                        item_id=str(item_id),
-                        title=item_data.get("title"),
-                        price=item_data.get("price"),
-                        area=item_data.get("area"),
-                        seller_name=item_data.get("seller_name"),
-                        item_url=item_data.get("item_url"),
-                        main_image=item_data.get("main_image"),
-                        publish_time=item_data.get("publish_time"),
-                        want_count=item_data.get("want_count"),
-                        view_count=item_data.get("view_count"),
-                        description=item_data.get("description"),
-                        detail_error=item_data.get("detail_error"),
-                        fetched_at=now,
-                    )
-                    db.add(new_item)
-                
-                upserted += 1
-            
-            # 更新任务状态
-            job.last_run_at = datetime.now(timezone.utc)
-            job.last_error = None
-            await db.commit()
-            
-            logger.info(f"采集任务 {job_id} 执行完成: 抓取 {len(items)} 条, 写入 {upserted} 条")
-            return {
-                "success": True,
-                "upserted": upserted,
-                "total": len(items),
-            }
-            
-        except ImportError as e:
-            error_msg = "采集服务不可用，请检查依赖"
-            logger.error(f"采集服务导入失败: {e}")
-            job.last_error = error_msg
-            job.last_run_at = datetime.now(timezone.utc)
-            await db.commit()
-            return {"success": False, "error": error_msg, "upserted": 0, "total": 0}
-            
-        except Exception as e:
-            error_msg = str(e)
-            logger.error(f"执行采集任务失败: {e}")
-            job.last_error = error_msg
-            job.last_run_at = datetime.now(timezone.utc)
-            await db.commit()
-            return {"success": False, "error": error_msg, "upserted": 0, "total": 0}
-        
-    except Exception as e:
-        await db.rollback()
-        logger.error(f"立即执行采集任务失败: {e}")
-        return {"success": False, "error": str(e), "upserted": 0, "total": 0}
+    """手动执行采集。调用方断开后，结束内部 HTTP 请求并等待清理。"""
+    result = await run_until_disconnected(
+        request,
+        lambda: goofish_crawl_manager.run_once(job_id=job_id, owner_id=user_id, manual=True),
+    )
+    if result is None:
+        result = GoofishRunOnceResult(success=False, error="采集请求已断开")
+    response = {"success": result.success, "upserted": result.upserted, "total": result.total}
+    if result.error:
+        response["error"] = normalize_rate_limit_message(result.error, result.code)
+    return response
 
 
 # ==================== 获取采集结果 ====================
@@ -447,12 +275,12 @@ async def list_job_items(
                 "want_count": item.want_count,
                 "view_count": item.view_count,
                 "description": item.description,
-                "detail_error": item.detail_error,
+                "detail_error": normalize_rate_limit_message(item.detail_error),
                 "fetched_at": safe_isoformat(item.fetched_at),
             })
         
         return {"items": item_list}
-        
+
     except Exception as e:
         logger.error(f"获取采集结果失败: {e}")
         return {"items": []}
@@ -472,62 +300,29 @@ class FetchBySellerRequest(BaseModel):
 @router.post("/fetch-by-seller")
 async def fetch_by_seller(
     payload: FetchBySellerRequest,
+    request: Request,
     current_user: User = Depends(get_current_active_user),
-    db: AsyncSession = Depends(get_db),
 ):
-    """通过卖家 userId 采集其主页商品，支持想要人数/浏览量筛选"""
-    try:
-        from common.models.xy_account import XYAccount
-        account_stmt = select(XYAccount).where(XYAccount.account_id == payload.cookie_id)
-        account_result = await db.execute(account_stmt)
-        account = account_result.scalar_one_or_none()
-
-        if not account or not account.cookie:
-            return ApiResponse(success=False, message="账号 Cookie 不可用")
-
-        from app.services.compass.goofish_compass import GoofishCompassService, GoofishCompassConfig
-
-        config = GoofishCompassConfig(
-            headless=not account.show_browser,
-            navigation_timeout_ms=30000,
-            network_idle_timeout_ms=15000,
-        )
-
-        service = GoofishCompassService(
-            user_id=str(account.id),
-            cookie_value=account.cookie,
-            config=config,
-        )
-
-        all_items = []
-        all_errors = []
-
-        for uid in payload.user_ids:
-            result = await service.fetch_by_seller(
-                user_id=uid,
-                min_want_count=payload.min_want_count,
-                min_view_count=payload.min_view_count,
-                max_pages=payload.max_pages,
-            )
-            if result.get("error"):
-                all_errors.append({"user_id": uid, "error": result["error"]})
-            else:
-                all_items.extend(result.get("items", []))
-
-        return ApiResponse(
-            success=len(all_items) > 0,
-            message=f"采集完成：成功 {len(all_items)} 个商品，失败 {len(all_errors)} 个卖家",
-            data={
-                "items": all_items,
-                "errors": all_errors,
-                "success_count": len(all_items),
-                "error_count": len(all_errors),
-            },
-        )
-
-    except Exception as e:
-        logger.error(f"按卖家采集异常: {e}")
-        return ApiResponse(success=False, message=f"采集失败: {str(e)}")
+    """通过卖家 userId 采集其主页商品，支持想要人数/浏览量筛选（委托浏览器服务执行）"""
+    ws_payload = FetchItemsBySellerRequest(
+        user_id=current_user.id,
+        account_id=payload.cookie_id,
+        seller_user_ids=payload.user_ids,
+        min_want_count=payload.min_want_count,
+        min_view_count=payload.min_view_count,
+        max_pages=payload.max_pages,
+    )
+    response = await websocket_client.fetch_items_by_seller(ws_payload, request)
+    if not response.success:
+        return ApiResponse(success=False, message=response.message or "按卖家采集失败")
+    data = response.data or {}
+    items_count = len(data.get("items", []))
+    errors_count = len(data.get("errors", []))
+    return ApiResponse(
+        success=items_count > 0,
+        message=f"采集完成：成功 {items_count} 个商品，失败 {errors_count} 个卖家",
+        data=data,
+    )
 
 
 # ==================== 按 ID 采集 ====================
@@ -541,60 +336,26 @@ class FetchByIdRequest(BaseModel):
 @router.post("/fetch-by-id")
 async def fetch_by_id(
     payload: FetchByIdRequest,
+    request: Request,
     current_user: User = Depends(get_current_active_user),
-    db: AsyncSession = Depends(get_db),
 ):
-    """通过 item_id 直接采集商品详情"""
-    try:
-        # 查询账号 Cookie
-        from common.models.xy_account import XYAccount
-        account_stmt = select(XYAccount).where(XYAccount.account_id == payload.cookie_id)
-        account_result = await db.execute(account_stmt)
-        account = account_result.scalar_one_or_none()
-
-        if not account or not account.cookie:
-            return ApiResponse(success=False, message="账号 Cookie 不可用")
-
-        from app.services.compass.goofish_compass import GoofishCompassService, GoofishCompassConfig
-
-        config = GoofishCompassConfig(
-            headless=not account.show_browser,
-            navigation_timeout_ms=30000,
-            network_idle_timeout_ms=15000,
-            detail_response_timeout_ms=7000,
-        )
-
-        service = GoofishCompassService(
-            user_id=str(account.id),
-            cookie_value=account.cookie,
-            config=config,
-        )
-
-        results = []
-        errors = []
-
-        for item_id in payload.item_ids:
-            result = await service.fetch_by_item_id(item_id)
-            if result.get("error"):
-                errors.append({"item_id": item_id, "error": result["error"]})
-            else:
-                items = result.get("items", [])
-                results.extend(items)
-
-        return ApiResponse(
-            success=len(results) > 0,
-            message=f"采集完成：成功 {len(results)} 个，失败 {len(errors)} 个",
-            data={
-                "items": results,
-                "errors": errors,
-                "success_count": len(results),
-                "error_count": len(errors),
-            },
-        )
-
-    except Exception as e:
-        logger.error(f"按ID采集异常: {e}")
-        return ApiResponse(success=False, message=f"采集失败: {str(e)}")
+    """通过 item_id 直接采集商品详情（委托浏览器服务执行）"""
+    ws_payload = FetchItemsByIdRequest(
+        user_id=current_user.id,
+        account_id=payload.cookie_id,
+        item_ids=payload.item_ids,
+    )
+    response = await websocket_client.fetch_items_by_id(ws_payload, request)
+    if not response.success:
+        return ApiResponse(success=False, message=response.message or "按ID采集失败")
+    data = response.data or {}
+    results = data.get("items", [])
+    errors = data.get("errors", [])
+    return ApiResponse(
+        success=len(results) > 0,
+        message=f"采集完成：成功 {len(results)} 个，失败 {len(errors)} 个",
+        data=data,
+    )
 
 
 # ==================== 采集结果导入素材库 ====================
@@ -700,7 +461,7 @@ async def import_to_materials(
 
     except Exception as e:
         await db.rollback()
-        logger.error(f"导入素材库失败: {e}")
+        logger.error(f"采集结果导入素材库失败: {e}")
         return ApiResponse(success=False, message=f"导入失败: {str(e)}")
 
 
