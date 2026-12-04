@@ -100,6 +100,21 @@ export function BasicSettingsTab({
             value={settings?.['captcha.slider_mode']}
             onSaved={(mode) => setSettings((current) => current ? { ...current, 'captcha.slider_mode': mode } : current)}
           />
+          <div className="flex items-center justify-between gap-4 border-t border-slate-100 py-3 dark:border-slate-700">
+            <div className="min-w-0">
+              <p className="font-medium text-slate-900 dark:text-slate-100">滑块验证通知邮箱</p>
+              <p className="text-sm text-slate-500 dark:text-slate-400">
+                自动滑动失败需人工操作时发送邮件通知（留空=不通知）
+              </p>
+            </div>
+            <input
+              type="email"
+              value={String(settings?.['captcha.slider_notify_email'] || '')}
+              onChange={(e) => setSettings((current) => current ? { ...current, 'captcha.slider_notify_email': e.target.value } : current)}
+              placeholder="your-email@qq.com"
+              className="input-ios w-56"
+            />
+          </div>
           <TokenApiModeSetting
             value={settings?.['token.api_mode']}
             remoteUrl={settings?.['token.remote_url']}
@@ -111,6 +126,20 @@ export function BasicSettingsTab({
               'token.remote_secret_key': remoteSecretKey ?? String(current['token.remote_secret_key'] || ''),
             } : current)}
           />
+          <div className="flex items-center justify-between border-t border-slate-100 py-3 dark:border-slate-700">
+            <div>
+              <p className="font-medium text-slate-900 dark:text-slate-100">Token过期通知</p>
+              <p className="text-sm text-slate-500 dark:text-slate-400">开启后Token正常过期也会发送通知（默认关闭）</p>
+            </div>
+            <label className="switch-ios">
+              <input
+                type="checkbox"
+                checked={String(settings?.['notify.token_expiry_notify'] || 'false') === 'true'}
+                onChange={(e) => setSettings((current) => current ? { ...current, 'notify.token_expiry_notify': e.target.checked ? 'true' : 'false' } : current)}
+              />
+              <span className="switch-slider"></span>
+            </label>
+          </div>
           <div className="flex justify-end border-t border-slate-100 pt-4 dark:border-slate-700">
             <button type="button" onClick={onBasicSave} disabled={basicSaving} className="btn-ios-primary">
               {basicSaving ? <ButtonLoading /> : <Save className="h-4 w-4" />}保存基础设置
