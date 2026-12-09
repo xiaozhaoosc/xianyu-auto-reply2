@@ -38,6 +38,7 @@ from . import (
     chat_quick_phrase,
     chat_customer_order,
     payment,
+    self_unblock,
     popup_announcements,
     confirm_receipt_messages,
     api_cookie_renew_logs,
@@ -157,6 +158,7 @@ api_router.include_router(cards.router, prefix="/cards", tags=["卡券管理"])
 api_router.include_router(distribution.router, prefix="/distribution", tags=["分销管理"])
 api_router.include_router(card_dock.router, tags=["分销卡券"])  # 已定义prefix="/card-dock"
 api_router.include_router(payment.router, tags=["支付管理"])  # 已定义prefix="/payment"
+api_router.include_router(self_unblock.router)
 
 # AI回复
 api_router.include_router(ai.router, prefix="/ai-reply-settings", tags=["AI回复"])
