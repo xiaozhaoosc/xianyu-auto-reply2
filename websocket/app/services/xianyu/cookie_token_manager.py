@@ -63,6 +63,12 @@ from common.utils.token_cache import TokenCacheValidity, classify_token_cache_va
 
 STARTUP_EXPIRED_CACHE_REFRESH_JITTER_SECONDS = 120
 
+# 启动阶段使用过期 Token 缓存连接后的立即刷新策略。
+# 防风控设计：有限次数 + 递增退避（30s/120s），连续失败达到上限即停止
+# 自动重试并发送告警，等待人工处理，避免高频触发滑块/风控（FAIL_SYS_USER_VALIDATE）。
+STARTUP_TOKEN_REFRESH_MAX_ATTEMPTS = 3
+STARTUP_TOKEN_RETRY_BACKOFF_SECONDS = (30, 120)
+
 class CookieTokenManager:
     """Cookie/Token管理器"""
     
@@ -387,6 +393,9 @@ class CookieTokenManager:
             if reason == "websocket_startup":
                 self.last_token_refresh_status = "success_from_expired_startup_cache"
                 self.parent._using_expired_startup_token = True
+                # 周期刷新循环按原间隔调度（防重复刷新），同时启动有限次数的立即刷新：
+                # 带过期 Token 的连接是僵尸连接（心跳正常但收不到消息、业务请求被拒），
+                # 必须尽快换新 Token；连续失败则停止并告警等待人工。
                 token_manager = getattr(self.parent, "token_manager", None)
                 if token_manager is not None:
                     refresh_jitter = random.uniform(
@@ -397,14 +406,79 @@ class CookieTokenManager:
                     refresh_delay = token_manager._effective_cookie_interval() + refresh_jitter
                     logger.warning(
                         f"【{self.cookie_id}】启动阶段使用过期Token缓存连接，"
-                        f"将在约{refresh_delay:.0f}秒后自动刷新Token"
+                        f"将立即尝试刷新Token（最多{STARTUP_TOKEN_REFRESH_MAX_ATTEMPTS}次，"
+                        f"失败即停止等人工）；周期刷新兜底保留在约{refresh_delay:.0f}秒后"
                     )
+                self._schedule_startup_expired_token_refresh()
             else:
                 self.last_token_refresh_status = "success_from_expired_cache"
         elif cached.get("renewal_promoted"):
             self.last_token_refresh_status = "success_from_renewal"
             await self._reconnect_websocket_for_renewed_token(reason="续期Token已生效")
         return cached_token
+
+    def _schedule_startup_expired_token_refresh(self) -> None:
+        """启动使用过期 Token 缓存后，调度有限次数的立即刷新任务。
+
+        防重复：同一实例只允许一个刷新任务在跑；实例重启后随实例销毁。
+        成功时 refresh_token 内部会写缓存并用新 Token 重连（僵尸连接自愈）；
+        连续失败达到上限时停止自动重试，仅发送告警等待人工处理。
+        """
+        existing = getattr(self.parent, "_startup_token_refresh_task", None)
+        if existing is not None and not existing.done():
+            logger.info(f"【{self.cookie_id}】启动Token刷新任务已在进行中，不重复调度")
+            return
+        # 置False：防止 worker 内 refresh_token 再次命中"启动过期缓存兜底"分支造成递归调度
+        self._startup_expired_cache_available = False
+        self.parent._startup_token_refresh_task = asyncio.create_task(
+            self._startup_expired_token_refresh_worker()
+        )
+
+    async def _startup_expired_token_refresh_worker(self) -> None:
+        """启动过期Token后的立即刷新worker：最多重试N次，失败即停止等人工。"""
+        try:
+            for attempt in range(1, STARTUP_TOKEN_REFRESH_MAX_ATTEMPTS + 1):
+                if attempt > 1:
+                    backoff = STARTUP_TOKEN_RETRY_BACKOFF_SECONDS[
+                        min(attempt - 2, len(STARTUP_TOKEN_RETRY_BACKOFF_SECONDS) - 1)
+                    ]
+                    logger.warning(
+                        f"【{self.cookie_id}】启动Token刷新将在{backoff}秒后进行"
+                        f"第{attempt}/{STARTUP_TOKEN_REFRESH_MAX_ATTEMPTS}次尝试（退避防风控）"
+                    )
+                    await asyncio.sleep(backoff)
+                logger.warning(
+                    f"【{self.cookie_id}】启动检测到Token缓存已过期，"
+                    f"立即刷新Token（第{attempt}/{STARTUP_TOKEN_REFRESH_MAX_ATTEMPTS}次尝试）"
+                )
+                try:
+                    token = await self.refresh_token()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    logger.error(f"【{self.cookie_id}】启动Token刷新异常: {self._safe_str(e)}")
+                    token = None
+                if token:
+                    logger.warning(
+                        f"【{self.cookie_id}】启动阶段Token刷新成功（第{attempt}次尝试），"
+                        f"连接将携带新Token自动重连"
+                    )
+                    return
+
+            # 全部失败：停止自动重试（避免持续触发风控），告警等待人工
+            alert_msg = (
+                f"账号 {self.cookie_id} 启动时Token缓存已过期，自动刷新连续"
+                f"{STARTUP_TOKEN_REFRESH_MAX_ATTEMPTS}次失败，已停止自动重试。"
+                f"当前连接可能收不到消息（僵尸连接），自动回复与发货会静默失败。"
+                f"请人工处理：重启该账号任务（内部API restart 会删除Token缓存用新Token重连），"
+                f"或更新Cookie/完成滑块验证后重启。"
+            )
+            logger.error(f"【{self.cookie_id}】{alert_msg}")
+            await self.send_token_refresh_notification(
+                alert_msg, notification_type="startup_token_refresh_failed"
+            )
+        except asyncio.CancelledError:
+            logger.info(f"【{self.cookie_id}】启动Token刷新任务已取消（实例重启）")
 
     async def _reconnect_websocket_for_renewed_token(
         self, reason: str = "Token续期生效"

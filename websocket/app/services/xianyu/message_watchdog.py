@@ -14,7 +14,9 @@
 即判定僵尸连接 → 触发实例重启 + 通知告警。
 
 安全设计：全部 fail-open——Redis 读不到、无推送证据、冷却期内都只跳过不动作；
-绝不会因为看门狗自身的故障导致重启。
+绝不会因为看门狗自身的故障导致重启。唯一例外是"无推送证据 + 长时零业务帧"
+的兜底路径（2026-12-17 教训：过期 Token 启动僵尸化整天零帧被静默跳过）——
+该路径只发送一次告警提醒人工核实，同样不自动重启。
 """
 from __future__ import annotations
 
@@ -29,6 +31,9 @@ STALE_THRESHOLD_S = 600        # 10 分钟
 CHECK_INTERVAL_S = 60          # 1 分钟
 # 看门狗触发的实例重启冷却（同一账号两次自动重启的最小间隔）
 RESTART_COOLDOWN_S = 1800      # 30 分钟
+# 无推送证据时的零业务帧告警阈值：连接存活超过该时长且一条业务帧都没收到，
+# 无法区分"没有买家咨询"与"僵尸连接"→ 只告警提醒人工核实，不自动重启
+NO_EVIDENCE_ALERT_THRESHOLD_S = 7200   # 2 小时
 
 
 class MessageStreamWatchdog:
@@ -45,6 +50,7 @@ class MessageStreamWatchdog:
         self.live = live
         self.cookie_id = live.cookie_id
         self._last_watchdog_restart = 0.0  # 本实例内的重启冷却计时
+        self._no_evidence_alert_sent = False  # 无证据零业务帧告警只发一次，防刷屏
 
     async def run(self):
         """看门狗主循环（被作为后台任务 create_task 运行）"""
@@ -68,6 +74,13 @@ class MessageStreamWatchdog:
     async def _check_once(self):
         now = time.time()
 
+        # 证据二：本连接最近一次成功解密的业务帧；MessageHandler 尚未创建时
+        # 用连接建立时刻作为基线（重启后旧推送不会立刻误触发）
+        handler = getattr(self.live, 'message_handler', None)
+        decrypt_ts = getattr(handler, 'last_decrypt_ts', 0.0) if handler else 0.0
+        conn_start = getattr(self.live, '_connection_start_time', 0.0) or 0.0
+        decrypt_ts = max(decrypt_ts, conn_start)
+
         # 证据一：推送通道（backend-web chat_new）最近一次入站买家消息时间
         try:
             from common.db.redis_client import get_redis_client
@@ -78,18 +91,14 @@ class MessageStreamWatchdog:
             logger.debug(f"【{self.cookie_id}】看门狗读取推送证据失败，跳过: {e}")
             return
         if not raw:
-            return  # 没有推送证据（但凡是买家消息都没来过），无可比对
+            # 没有推送证据：无法判定是"没有买家咨询"还是"僵尸连接"，
+            # 走兜底告警路径（仅告警，不重启）
+            await self._check_zero_frames_without_evidence(now, decrypt_ts)
+            return
         try:
             push_ts = float(raw)
         except (TypeError, ValueError):
             return
-
-        # 证据二：本连接最近一次成功解密的业务帧；MessageHandler 尚未创建时
-        # 用连接建立时刻作为基线（重启后旧推送不会立刻误触发）
-        handler = getattr(self.live, 'message_handler', None)
-        decrypt_ts = getattr(handler, 'last_decrypt_ts', 0.0) if handler else 0.0
-        conn_start = getattr(self.live, '_connection_start_time', 0.0) or 0.0
-        decrypt_ts = max(decrypt_ts, conn_start)
 
         # 判定：推送比解密新（说明断流的窗口里确有买家消息进来）
         #       且推送发生在阈值窗口内（排除几小时前的旧消息造成的误触发）
@@ -131,3 +140,36 @@ class MessageStreamWatchdog:
             logger.warning(f"【{self.cookie_id}】看门狗告警发送失败(不影响重启): {e}")
 
         await self.live.restart_instance(reason=alert_msg)
+
+    async def _check_zero_frames_without_evidence(self, now: float, decrypt_ts: float) -> None:
+        """无推送证据时的兜底告警：长时零业务帧也可能是僵尸连接。
+
+        推送证据（watchdog:push_ts）只在前端聊天页在线且有买家消息时才存在，
+        证据缺失时无法区分"没有买家咨询"与"僵尸连接"（2026-12-17 三个账号
+        带过期 Token 启动僵尸化整天零业务帧，就因无推送证据被看门狗静默跳过）。
+        因此本路径只发一次告警提醒人工核实，绝不自动重启。
+        """
+        if self._no_evidence_alert_sent:
+            return
+        if (now - decrypt_ts) < NO_EVIDENCE_ALERT_THRESHOLD_S:
+            return
+        self._no_evidence_alert_sent = True
+
+        logger.warning(
+            f"【{self.cookie_id}】🐕 连接已 {(now - decrypt_ts) / 3600:.1f} 小时"
+            f"零业务帧且推送通道无任何证据，提醒人工核实（不自动重启）"
+        )
+        alert_msg = (
+            f"账号 {self.cookie_id} 的自动回复消息连接已 "
+            f"{(now - decrypt_ts) / 3600:.1f} 小时未收到任何业务消息，"
+            f"且推送通道无买家消息证据，无法自动判定是否僵尸连接，"
+            f"已停止静默跳过并提醒人工核实。"
+            f"若店铺确实长时间无买家咨询可忽略；"
+            f"否则建议重启该账号任务（restart 会用新 Token 重连）验证消息流是否恢复。"
+        )
+        try:
+            await self.live.send_token_refresh_notification(
+                alert_msg, notification_type="message_watchdog_no_evidence"
+            )
+        except Exception as e:
+            logger.warning(f"【{self.cookie_id}】无证据零业务帧告警发送失败: {e}")
